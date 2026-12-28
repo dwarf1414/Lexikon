@@ -3,6 +3,7 @@ const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const normalize=s=>String(s??'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/ß/g,'ss').toLocaleLowerCase('de');
 let db=null,alliance='Alle',faction='',limit=40;
+let swRegistration=null,updating=false,importing=false;
 const alliances=['Alle','Ordnung','Chaos','Tod','Zerstörung'];
 const isText=x=>typeof x==='string'&&x.length<=400;
 function validate(d){
@@ -37,7 +38,41 @@ $('factions').addEventListener('click',e=>{let b=e.target.closest('[data-faction
 $('results').addEventListener('click',e=>{if(e.target.id==='more'){limit+=40;results()}if(e.target.id==='clearSearch'){$('search').value='';limit=40;results()}});
 $('search').addEventListener('input',()=>{limit=40;results()});
 $('settingsBtn').addEventListener('click',()=>{$('settings').hidden=!$('settings').hidden});
-$('file').addEventListener('change',async()=>{let file=$('file').files[0];if(!file)return;try{if(file.size>15*1024*1024)throw Error('Datei zu groß.');let next=validate(JSON.parse(await file.text()));await storage('readwrite',o=>o.put(next,'active'));db=next;alliance='Alle';faction='';limit=40;render();$('settings').hidden=true;if(navigator.storage?.persist)navigator.storage.persist().catch(()=>{})}catch(e){$('dbstatus').textContent='Import nicht gespeichert: '+e.message+' Bisherige Daten bleiben erhalten.'}finally{$('file').value=''}});
-$('remove').addEventListener('click',async()=>{if(!confirm('Lokale Lexikon-Daten entfernen? Die Originaldatei bleibt in Dateien.'))return;try{await storage('readwrite',o=>o.delete('active'));db=null;faction='';alliance='Alle';render()}catch(e){$('dbstatus').textContent='Entfernen fehlgeschlagen: '+e.message}});
+$('file').addEventListener('change',async()=>{let file=$('file').files[0];if(!file||updating||importing)return;importing=true;$('updateBtn').disabled=true;try{if(file.size>15*1024*1024)throw Error('Datei zu groß.');let next=validate(JSON.parse(await file.text()));await storage('readwrite',o=>o.put(next,'active'));db=next;alliance='Alle';faction='';limit=40;render();$('settings').hidden=true;if(navigator.storage?.persist)navigator.storage.persist().catch(()=>{})}catch(e){$('dbstatus').textContent='Import nicht gespeichert: '+e.message+' Bisherige Daten bleiben erhalten.'}finally{$('file').value='';importing=false;$('updateBtn').disabled=false}});
+$('remove').addEventListener('click',async()=>{if(updating||importing)return;if(!confirm('Lokale Lexikon-Daten entfernen? Die Originaldatei bleibt in Dateien.'))return;try{await storage('readwrite',o=>o.delete('active'));db=null;faction='';alliance='Alle';render()}catch(e){$('dbstatus').textContent='Entfernen fehlgeschlagen: '+e.message}});
 $('export').addEventListener('click',()=>{if(!db)return;const url=URL.createObjectURL(new Blob([JSON.stringify(db)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='AoS_Lexikon_Sicherung_DB'+db.version+'_PRIVAT.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000)});
-(async()=>{try{let stored=await storage('readonly',o=>o.get('active'));if(stored)db=validate(stored)}catch(e){$('dbstatus').textContent=e.message}render();$('settings').hidden=!!db;if('serviceWorker'in navigator){try{await navigator.serviceWorker.register('./sw.js');await navigator.serviceWorker.ready;$('offline').textContent='Offline-App bereit.'}catch(e){$('offline').textContent='Offline-Installation nicht bestätigt.'}}})();
+// The update path only manages app assets; it never touches IndexedDB.
+function registerApp(){
+ if(!swRegistration){swRegistration=navigator.serviceWorker.register('./sw.js',{updateViaCache:'none'}).catch(error=>{swRegistration=null;throw error})}
+ return swRegistration;
+}
+function timed(p,ms=25000){let timer;return Promise.race([p,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Zeitüberschreitung')),ms)})]).finally(()=>clearTimeout(timer))}
+function waitForWorker(worker){
+ return new Promise((resolve,reject)=>{
+  const sw=navigator.serviceWorker;let timer;
+  function cleanup(){clearTimeout(timer);worker.removeEventListener('statechange',check);sw.removeEventListener('controllerchange',check)}
+  function check(){if(worker.state==='redundant'){cleanup();reject(Error('Neue App-Dateien konnten nicht installiert werden.'))}else if(worker.state==='activated'&&sw.controller===worker){cleanup();resolve()}}
+  worker.addEventListener('statechange',check);sw.addEventListener('controllerchange',check);
+  timer=setTimeout(()=>{cleanup();reject(Error('Neue Version noch nicht aktiviert.'))},25000);
+  if(worker.state==='installed')worker.postMessage({type:'LEXIKON_ACTIVATE'});
+  check();
+ });
+}
+async function updateApp(){
+ if(updating||importing)return;
+ const status=$('updateStatus');
+ if(navigator.onLine===false){status.textContent='Keine Internetverbindung. Offline weiter nutzbar.';return}
+ if(!('serviceWorker' in navigator)){status.textContent='App-Update hier nicht verfügbar. Bitte in Safari öffnen.';return}
+ updating=true;$('updateBtn').disabled=true;$('file').disabled=true;$('remove').disabled=true;status.textContent='Suche nach neuer Version …';
+ try{
+  const reg=await timed(registerApp());
+  await timed(reg.update());
+  const worker=reg.installing||reg.waiting||reg.active;
+  if(worker&&(worker.state!=='activated'||navigator.serviceWorker.controller!==worker)){status.textContent='App-Dateien werden aktualisiert …';await waitForWorker(worker)}
+  if(!navigator.serviceWorker.controller)throw Error('Offline-App noch nicht bereit.');
+  status.textContent='Update geprüft. App wird neu geladen …';
+  location.reload();
+ }catch(e){status.textContent='Update nicht abgeschlossen. Bitte online erneut versuchen.';updating=false;$('updateBtn').disabled=false;$('file').disabled=false;$('remove').disabled=!db;}
+}
+$('updateBtn').addEventListener('click',updateApp);
+(async()=>{try{let stored=await storage('readonly',o=>o.get('active'));if(stored)db=validate(stored)}catch(e){$('dbstatus').textContent=e.message}render();$('settings').hidden=!!db;if('serviceWorker'in navigator){try{await registerApp();await navigator.serviceWorker.ready;$('offline').textContent='Offline-App bereit.'}catch(e){$('offline').textContent='Offline-Installation nicht bestätigt.'}}})();
